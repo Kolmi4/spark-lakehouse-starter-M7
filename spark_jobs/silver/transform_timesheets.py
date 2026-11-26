@@ -1,27 +1,17 @@
-"""Silver transformation & quarantine skeleton for `silver_timesheets`.
+"""Silver timesheets: deduplicate by ts_id and quarantine invalid rows.
 
-TODO (Student Deliverable):
-1. Deduplicate exact and near-duplicates by `ts_id` using a deterministic
-   `Window.partitionBy("ts_id").orderBy(...)` rule (document in `docs/architecture.md`).
-2. Route invalid rows to `silver_quarantine/timesheets` with `dq_reasons: array<string>`
-   and `_batch_date`:
-   - `project_id IS NULL`
-   - `hours <= 0` or `hours > 24`
-   - Post-termination entries (`work_date >= employee.termination_date`)
-3. Write valid rows idempotently to `silver/silver_timesheets`.
-4. Emit DQ check results to `dq/dq_audit_results` (e.g., quarantine ratio WARN,
-   zombie timesheet count WARN, non-null PK ERROR).
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.2, 3.5, 4.2.B.2) and `docs/SANITY_CHECKS.md`.
+Tie-breaker for duplicates of the same ts_id: keep the row without DQ problems first,
+then the row with the lowest hours.
 """
 
 from __future__ import annotations
 
 import argparse
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 
 
 def run(
@@ -30,8 +20,54 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
-    """TODO: Build `silver/silver_timesheets` and `silver_quarantine/timesheets`."""
-    raise NotImplementedError("TODO: Implement Silver transformation for timesheets.")
+    lakehouse = get_lakehouse_root(lakehouse_root)
+
+    ts = (
+        spark.read.format("delta")
+        .load(join_path(lakehouse, "bronze", "timesheets"))
+        .filter(F.col("_batch_date") == batch_date)
+        .drop("_ingested_at", "_source_file")
+    )
+
+    # termination date of each employee (current SCD2 row)
+    term = (
+        spark.read.format("delta")
+        .load(join_path(lakehouse, "silver", "silver_employees_scd2"))
+        .filter("is_current")
+        .select("emp_id", "termination_date")
+    )
+    ts = ts.join(term, "emp_id", "left")
+
+    reasons = F.array(
+        F.when(F.col("project_id").isNull(), F.lit("missing_project_id")),
+        F.when(F.col("hours") <= 0, F.lit("hours_le_0")),
+        F.when(F.col("hours") > 24, F.lit("hours_gt_24")),
+        F.when(F.col("work_date") >= F.col("termination_date"), F.lit("after_termination")),
+    )
+    ts = ts.withColumn("dq_reasons", F.filter(reasons, lambda r: r.isNotNull()))
+
+    w = Window.partitionBy("ts_id").orderBy(F.size("dq_reasons"), F.col("hours"))
+    ts = ts.withColumn("rn", F.row_number().over(w)).filter("rn = 1").drop("rn")
+
+    valid = ts.filter(F.size("dq_reasons") == 0).drop("dq_reasons", "termination_date")
+    quarantine = ts.filter(F.size("dq_reasons") > 0).drop("termination_date")
+
+    # replace only this batch_date, so a re-run does not make duplicates
+    (
+        valid.write.format("delta")
+        .mode("overwrite")
+        .partitionBy("_batch_date")
+        .option("replaceWhere", f"_batch_date = '{batch_date}'")
+        .save(join_path(lakehouse, "silver", "silver_timesheets"))
+    )
+    (
+        quarantine.write.format("delta")
+        .mode("overwrite")
+        .partitionBy("_batch_date")
+        .option("replaceWhere", f"_batch_date = '{batch_date}'")
+        .save(join_path(lakehouse, "silver_quarantine", "timesheets"))
+    )
+    print(f"silver_timesheets: {valid.count()} valid, {quarantine.count()} quarantined")
 
 
 def parse_args() -> argparse.Namespace:

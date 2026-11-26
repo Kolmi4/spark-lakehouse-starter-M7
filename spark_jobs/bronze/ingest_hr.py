@@ -1,25 +1,44 @@
-"""Bronze ingestion skeleton for HR domain (`employees` CSV and `timesheets` Parquet).
-
-TODO (Student Deliverable):
-1. Read daily Hive-partitioned files for `batch_date`:
-   - `<landing_root>/employees/date=<batch_date>/part-000.csv`
-   - `<landing_root>/timesheets/date=<batch_date>/part-000.parquet`
-2. Preserve raw values with zero lossy transformations.
-3. Append `_batch_date`, `_ingested_at`, `_source_file`.
-4. Write idempotently partitioned by `_batch_date` (replace only `batch_date`
-   via `replaceWhere` or Delta `delete` + `append`) to `bronze/employees` and
-   `bronze/timesheets`.
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.2, 4.2.A) and `docs/SANITY_CHECKS.md`.
-"""
+"""Bronze ingestion for HR data: employees (csv) and timesheets (parquet)."""
 
 from __future__ import annotations
 
 import argparse
+import os
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import StringType, StructField, StructType
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import (
+    get_lakehouse_root,
+    get_landing_root,
+    get_spark_session,
+    join_path,
+)
+
+# all columns as string, no casting in bronze
+EMPLOYEES_SCHEMA = StructType(
+    [
+        StructField(c, StringType())
+        for c in [
+            "emp_id",
+            "full_name",
+            "department",
+            "role",
+            "seniority_level",
+            "hourly_rate_eur",
+            "hire_date",
+            "last_promotion_date",
+            "work_mode",
+            "distance_km",
+            "manager_id",
+            "is_active",
+            "termination_date",
+            "churn_type",
+            "snapshot_date",
+        ]
+    ]
+)
 
 
 def run(
@@ -28,8 +47,51 @@ def run(
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
 ) -> None:
-    """TODO: Implement Bronze ingestion for `employees` and `timesheets`."""
-    raise NotImplementedError("TODO: Implement Bronze HR ingestion for employees and timesheets.")
+    landing = get_landing_root(landing_root)
+    lakehouse = get_lakehouse_root(lakehouse_root)
+
+    # employees (full snapshot every day)
+    emp_file = join_path(landing, "employees", f"date={batch_date}", "part-000.csv")
+    if os.path.exists(emp_file):
+        employees = (
+            spark.read.option("header", "true")
+            .schema(EMPLOYEES_SCHEMA)
+            .csv(emp_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        # replace only this day, so a re-run does not make duplicates
+        (
+            employees.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "employees"))
+        )
+        print(f"bronze/employees: {employees.count()} rows")
+    else:
+        print(f"no employees file for {batch_date}")
+
+    # timesheets (parquet already has types, we keep them)
+    ts_file = join_path(landing, "timesheets", f"date={batch_date}", "part-000.parquet")
+    if os.path.exists(ts_file):
+        timesheets = (
+            spark.read.parquet(ts_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        (
+            timesheets.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "timesheets"))
+        )
+        print(f"bronze/timesheets: {timesheets.count()} rows")
+    else:
+        print(f"no timesheets file for {batch_date}")
 
 
 def parse_args() -> argparse.Namespace:

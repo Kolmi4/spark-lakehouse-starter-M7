@@ -1,27 +1,40 @@
-"""Bronze ingestion skeleton for Finance domain (`fx_rates`, `invoices`, `expenses`).
-
-TODO (Student Deliverable):
-1. Read daily Hive-partitioned files for `batch_date`:
-   - `<landing_root>/fx_rates/date=<batch_date>/part-000.json`
-     IMPORTANT: `fx_rates` is delivered on **weekdays only** (no Saturday/Sunday
-     files). Handle missing weekend `fx_rates` partitions gracefully without failing!
-   - `<landing_root>/invoices/date=<batch_date>/part-000.jsonl`
-     Keep raw `issued_at` and `paid_at` strings (ISO & `DD.MM.YYYY`) unchanged in Bronze.
-   - `<landing_root>/expenses/date=<batch_date>/part-000.csv`
-2. Append `_batch_date`, `_ingested_at`, `_source_file`.
-3. Write idempotently partitioned by `_batch_date` to `bronze/fx_rates`,
-   `bronze/invoices`, and `bronze/expenses`.
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.4, 4.2.A) and `docs/SANITY_CHECKS.md`.
-"""
+"""Bronze ingestion for finance data: fx_rates, invoices and expenses."""
 
 from __future__ import annotations
 
 import argparse
+import os
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import StringType, StructField, StructType
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import (
+    get_lakehouse_root,
+    get_landing_root,
+    get_spark_session,
+    join_path,
+)
+
+# all columns as string, silver will cast them
+FX_SCHEMA = StructType(
+    [StructField(c, StringType()) for c in ["rate_date", "currency_from", "currency_to", "rate"]]
+)
+
+# issued_at and paid_at stay raw strings (mixed date formats are fixed in silver)
+INVOICES_SCHEMA = StructType(
+    [
+        StructField(c, StringType())
+        for c in ["inv_id", "client_id", "project_id", "amount", "currency", "issued_at", "paid_at"]
+    ]
+)
+
+EXPENSES_SCHEMA = StructType(
+    [
+        StructField(c, StringType())
+        for c in ["exp_id", "department", "category", "amount", "currency", "expense_date"]
+    ]
+)
 
 
 def run(
@@ -30,8 +43,74 @@ def run(
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
 ) -> None:
-    """TODO: Implement Bronze ingestion for `fx_rates`, `invoices`, and `expenses`."""
-    raise NotImplementedError("TODO: Implement Bronze Finance ingestion.")
+    landing = get_landing_root(landing_root)
+    lakehouse = get_lakehouse_root(lakehouse_root)
+
+    # fx rates - no files on weekends, then we just skip
+    fx_file = join_path(landing, "fx_rates", f"date={batch_date}", "part-000.json")
+    if os.path.exists(fx_file):
+        fx = (
+            spark.read.option("multiLine", "true")
+            .schema(FX_SCHEMA)
+            .json(fx_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        # replace only this day, so a re-run does not make duplicates
+        (
+            fx.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "fx_rates"))
+        )
+        print(f"bronze/fx_rates: {fx.count()} rows")
+    else:
+        print(f"no fx_rates file for {batch_date} (weekend), skipping")
+
+    # invoices
+    inv_file = join_path(landing, "invoices", f"date={batch_date}", "part-000.jsonl")
+    if os.path.exists(inv_file):
+        invoices = (
+            spark.read.schema(INVOICES_SCHEMA)
+            .json(inv_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        (
+            invoices.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "invoices"))
+        )
+        print(f"bronze/invoices: {invoices.count()} rows")
+    else:
+        print(f"no invoices file for {batch_date}")
+
+    # expenses
+    exp_file = join_path(landing, "expenses", f"date={batch_date}", "part-000.csv")
+    if os.path.exists(exp_file):
+        expenses = (
+            spark.read.option("header", "true")
+            .schema(EXPENSES_SCHEMA)
+            .csv(exp_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        (
+            expenses.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "expenses"))
+        )
+        print(f"bronze/expenses: {expenses.count()} rows")
+    else:
+        print(f"no expenses file for {batch_date}")
 
 
 def parse_args() -> argparse.Namespace:

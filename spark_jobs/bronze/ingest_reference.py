@@ -1,25 +1,39 @@
-"""Bronze ingestion skeleton for `projects` and `survey_questions` (full-load reference datasets).
-
-TODO (Student Deliverable):
-1. Ingest `<landing_root>/projects/projects.csv` (header=True, explicit schema:
-   `project_id`, `client_id`, `budget_eur`, `status`).
-2. Ingest `<landing_root>/survey_questions/survey_questions.json` (multiline JSON array
-   of 10 question definitions: `question_id`, `dimension`, `scale_min`, `scale_max`,
-   `prompt_text`).
-3. Append standardized Bronze metadata (`_batch_date`, `_ingested_at`, `_source_file`).
-4. Write idempotently to `<lakehouse_root>/bronze/projects` and
-   `<lakehouse_root>/bronze/survey_questions` (Delta Lake).
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.1, 3.3, 4.2.A) and `docs/SANITY_CHECKS.md`.
-"""
+"""Bronze ingestion for projects and survey_questions (full load files)."""
 
 from __future__ import annotations
 
 import argparse
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import StringType, StructField, StructType
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import (
+    get_lakehouse_root,
+    get_landing_root,
+    get_spark_session,
+    join_path,
+)
+
+# everything is read as string, silver will cast the types
+PROJECTS_SCHEMA = StructType(
+    [
+        StructField("project_id", StringType()),
+        StructField("client_id", StringType()),
+        StructField("budget_eur", StringType()),
+        StructField("status", StringType()),
+    ]
+)
+
+SURVEY_QUESTIONS_SCHEMA = StructType(
+    [
+        StructField("question_id", StringType()),
+        StructField("dimension", StringType()),
+        StructField("scale_min", StringType()),
+        StructField("scale_max", StringType()),
+        StructField("prompt_text", StringType()),
+    ]
+)
 
 
 def run(
@@ -28,10 +42,37 @@ def run(
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
 ) -> None:
-    """TODO: Implement Bronze ingestion for `projects` and `survey_questions`."""
-    raise NotImplementedError(
-        "TODO: Implement Bronze ingestion for projects & survey_questions (see ingest_clients.py)."
+    landing = get_landing_root(landing_root)
+    lakehouse = get_lakehouse_root(lakehouse_root)
+
+    # projects
+    projects = (
+        spark.read.option("header", "true")
+        .schema(PROJECTS_SCHEMA)
+        .csv(join_path(landing, "projects", "projects.csv"))
+        .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+        .withColumn("_ingested_at", F.current_timestamp())
+        .withColumn("_source_file", F.input_file_name())
     )
+    # full load, so we overwrite the whole table
+    projects.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(
+        join_path(lakehouse, "bronze", "projects")
+    )
+    print(f"bronze/projects: {projects.count()} rows")
+
+    # survey questions (the file is one json array, so multiLine is needed)
+    questions = (
+        spark.read.option("multiLine", "true")
+        .schema(SURVEY_QUESTIONS_SCHEMA)
+        .json(join_path(landing, "survey_questions", "survey_questions.json"))
+        .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+        .withColumn("_ingested_at", F.current_timestamp())
+        .withColumn("_source_file", F.input_file_name())
+    )
+    questions.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(
+        join_path(lakehouse, "bronze", "survey_questions")
+    )
+    print(f"bronze/survey_questions: {questions.count()} rows")
 
 
 def parse_args() -> argparse.Namespace:

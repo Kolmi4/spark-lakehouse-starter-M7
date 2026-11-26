@@ -1,25 +1,37 @@
-"""Bronze ingestion skeleton for `crm_events` and `employee_surveys` (JSONL batches).
-
-TODO (Student Deliverable):
-1. Read `<landing_root>/crm_events/date=<batch_date>/part-000.jsonl`, preserving
-   the polymorphic `payload` JSON untouched (read as raw string or map/struct
-   without dropping event-specific fields).
-2. Read `<landing_root>/employee_surveys/date=<batch_date>/part-000.jsonl`
-   (note: pulse surveys only drop on survey wave dates, e.g. Days 9-16 for Wave 1;
-   handle dates without survey drops gracefully!).
-3. Append `_batch_date`, `_ingested_at`, `_source_file` and write idempotently
-   partitioned by `_batch_date` to `bronze/crm_events` and `bronze/employee_surveys`.
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.1, 3.3, 4.2.A) and `docs/SANITY_CHECKS.md`.
-"""
+"""Bronze ingestion for crm_events and employee_surveys (jsonl files)."""
 
 from __future__ import annotations
 
 import argparse
+import os
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import StringType, StructField, StructType
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import (
+    get_lakehouse_root,
+    get_landing_root,
+    get_spark_session,
+    join_path,
+)
+
+# payload is read as string, so we keep the raw json text
+# (the fields inside are different for each event_type)
+CRM_SCHEMA = StructType(
+    [
+        StructField(c, StringType())
+        for c in ["event_id", "client_id", "event_type", "timestamp", "payload"]
+    ]
+)
+
+# answers is also kept as raw json text, silver will parse it
+SURVEYS_SCHEMA = StructType(
+    [
+        StructField(c, StringType())
+        for c in ["survey_id", "emp_id", "submitted_at", "enps_score", "overall_comment", "answers"]
+    ]
+)
 
 
 def run(
@@ -28,8 +40,51 @@ def run(
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
 ) -> None:
-    """TODO: Implement Bronze ingestion for `crm_events` and `employee_surveys`."""
-    raise NotImplementedError("TODO: Implement Bronze CRM & Surveys ingestion.")
+    landing = get_landing_root(landing_root)
+    lakehouse = get_lakehouse_root(lakehouse_root)
+
+    # crm events
+    crm_file = join_path(landing, "crm_events", f"date={batch_date}", "part-000.jsonl")
+    if os.path.exists(crm_file):
+        crm = (
+            spark.read.schema(CRM_SCHEMA)
+            .json(crm_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        # replace only this day, so a re-run does not make duplicates
+        (
+            crm.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "crm_events"))
+        )
+        print(f"bronze/crm_events: {crm.count()} rows")
+    else:
+        print(f"no crm_events file for {batch_date}")
+
+    # surveys only come on survey wave days, other days have no file
+    srv_file = join_path(landing, "employee_surveys", f"date={batch_date}", "part-000.jsonl")
+    if os.path.exists(srv_file):
+        surveys = (
+            spark.read.schema(SURVEYS_SCHEMA)
+            .json(srv_file)
+            .withColumn("_batch_date", F.to_date(F.lit(batch_date)))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        (
+            surveys.write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .option("replaceWhere", f"_batch_date = '{batch_date}'")
+            .save(join_path(lakehouse, "bronze", "employee_surveys"))
+        )
+        print(f"bronze/employee_surveys: {surveys.count()} rows")
+    else:
+        print(f"no employee_surveys file for {batch_date} (no survey that day), skipping")
 
 
 def parse_args() -> argparse.Namespace:
